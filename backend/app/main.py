@@ -43,8 +43,8 @@ retrieval = RetrievalService()
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    migrate_users_table()
     Base.metadata.create_all(engine)
+    migrate_users_table()
     with Session(engine) as db:
         admin = db.scalar(select(User).where(User.email == settings.admin_email.lower()))
         if not admin:
