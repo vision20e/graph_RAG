@@ -11,6 +11,16 @@ type AdminDocument = { id: string; title: string; user_emails: string[]; departm
 type UserDetail = { id: string; email: string; display_name: string; is_admin: boolean; departments: string[]; roles: string[]; direct_document_ids: string[]; all_allowed_documents: { id: string; title: string }[] }
 type DepartmentSummary = { id: string; name: string; user_emails: string[]; document_ids: string[] }
 type RoleSummary = { id: string; name: string; user_emails: string[]; document_ids: string[] }
+type AuditEvent = { id: string; actor_email: string | null; event_type: string; outcome: string; latency_ms: number | null; details: Record<string, unknown>; created_at: string | null }
+type AuditOverview = {
+  total_events: number
+  query_count: number
+  no_access_count: number
+  fallback_count: number
+  average_query_latency_ms: number
+  daily_events: { date: string; count: number }[]
+  event_breakdown: { event_type: string; count: number }[]
+}
 
 type ChatSession = { id: string; title: string; created_at?: string; updated_at?: string }
 type ChatMessage = {
@@ -132,11 +142,14 @@ function App() {
   const messagesEndRef = useRef<HTMLDivElement>(null)
 
   // Admin section states
-  const [adminTab, setAdminTab] = useState<'documents' | 'users' | 'departments' | 'roles'>('documents')
+  const [adminTab, setAdminTab] = useState<'documents' | 'users' | 'departments' | 'roles' | 'audit'>('documents')
   const [documents, setDocuments] = useState<AdminDocument[]>([])
   const [adminUsers, setAdminUsers] = useState<User[]>([])
   const [departments, setDepartments] = useState<DepartmentSummary[]>([])
   const [roles, setRoles] = useState<RoleSummary[]>([])
+  const [auditOverview, setAuditOverview] = useState<AuditOverview | null>(null)
+  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([])
+  const [auditFilter, setAuditFilter] = useState('')
 
   // Selected Item details for Admin
   const [selectedDoc, setSelectedDoc] = useState<AdminDocument | null>(null)
@@ -187,6 +200,50 @@ function App() {
       console.error(e)
     }
   }
+
+  const loadAuditData = async (tok: string, eventType = auditFilter) => {
+    try {
+      const filter = eventType ? `?event_type=${encodeURIComponent(eventType)}` : ''
+      const [overview, events] = await Promise.all([
+        api('/admin/audit/overview', {}, tok),
+        api(`/admin/audit/events${filter}`, {}, tok),
+      ])
+      setAuditOverview(overview)
+      setAuditEvents(events)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to load audit data')
+    }
+  }
+
+  const downloadAuditCsv = async () => {
+    try {
+      const response = await fetch(`${API_URL}/admin/audit/export`, { headers: { Authorization: `Bearer ${token}` } })
+      if (!response.ok) throw new Error('Could not export audit events')
+      const url = URL.createObjectURL(await response.blob())
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'audit-events.csv'
+      link.click()
+      URL.revokeObjectURL(url)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not export audit events')
+    }
+  }
+
+  const formatAuditDetails = (event: AuditEvent) => {
+    const details = event.details || {}
+    if (event.event_type === 'query') {
+      const cache = details.auth_cache_hit ? 'cache hit' : 'graph lookup'
+      return `${details.channel || 'query'} · ${details.authorized_document_count ?? 0} allowed docs · ${details.retrieved_chunk_count ?? 0} chunks · ${details.generation_mode || 'not run'} · ${cache}`
+    }
+    const identifiers = ['document_id', 'department_id', 'role_id', 'target_user_id']
+      .map(key => details[key])
+      .filter(Boolean)
+    return identifiers.length ? identifiers.join(' · ') : 'Configuration action recorded'
+  }
+
+  const auditMaxDailyCount = Math.max(1, ...(auditOverview?.daily_events.map(item => item.count) || [0]))
+  const auditMaxBreakdownCount = Math.max(1, ...(auditOverview?.event_breakdown.map(item => item.count) || [0]))
 
   const loadChatSessions = async (tok: string, targetId?: string) => {
     try {
@@ -725,6 +782,7 @@ function App() {
                 <button className={adminTab === 'users' ? 'active' : ''} onClick={() => { setAdminTab('users'); setSelectedUser(null) }}>👥 Users</button>
                 <button className={adminTab === 'departments' ? 'active' : ''} onClick={() => { setAdminTab('departments'); setSelectedDept(null) }}>🏢 Departments</button>
                 <button className={adminTab === 'roles' ? 'active' : ''} onClick={() => { setAdminTab('roles'); setSelectedRole(null) }}>🛡️ Roles</button>
+                <button className={adminTab === 'audit' ? 'active' : ''} onClick={() => { setAdminTab('audit'); loadAuditData(token) }}>📊 Audit & Traces</button>
               </nav>
 
               {statusMessage && <p className="success">{statusMessage}</p>}
@@ -1092,6 +1150,95 @@ function App() {
                     </div>
                   </div>
                 )
+              )}
+
+              {adminTab === 'audit' && (
+                <div className="audit-center">
+                  <div className="audit-header">
+                    <div>
+                      <p className="eyebrow">OBSERVABILITY CENTER</p>
+                      <h2>Audit & Traces</h2>
+                      <p className="muted">Privacy-safe operational evidence. Query text, document content, API keys, and tokens are never recorded here.</p>
+                    </div>
+                    <div className="audit-actions">
+                      <button className="secondary-button" onClick={() => loadAuditData(token)}>↻ Refresh</button>
+                      <button onClick={downloadAuditCsv}>⇩ Export CSV</button>
+                    </div>
+                  </div>
+
+                  {!auditOverview ? (
+                    <div className="audit-empty">Loading trace data…</div>
+                  ) : (
+                    <>
+                      <div className="audit-stat-grid">
+                        <div className="audit-stat-card"><span>Total events</span><strong>{auditOverview.total_events}</strong><small>Latest 1,000 events</small></div>
+                        <div className="audit-stat-card"><span>RAG queries</span><strong>{auditOverview.query_count}</strong><small>Chat and API search</small></div>
+                        <div className="audit-stat-card warn"><span>No-access decisions</span><strong>{auditOverview.no_access_count}</strong><small>Stopped before retrieval</small></div>
+                        <div className="audit-stat-card"><span>Avg. query latency</span><strong>{auditOverview.average_query_latency_ms} ms</strong><small>Authorization + retrieval + answer</small></div>
+                      </div>
+
+                      <div className="audit-chart-grid">
+                        <section className="audit-chart-card">
+                          <div><h3>Activity, last 7 days</h3><p>Recorded audit events per day</p></div>
+                          <div className="daily-bar-chart">
+                            {auditOverview.daily_events.map(item => (
+                              <div className="daily-bar-column" key={item.date} title={`${item.date}: ${item.count} events`}>
+                                <span className="daily-bar-value">{item.count}</span>
+                                <div className="daily-bar-track"><div className="daily-bar-fill" style={{ height: `${Math.max(6, (item.count / auditMaxDailyCount) * 100)}%` }} /></div>
+                                <small>{item.date.slice(5)}</small>
+                              </div>
+                            ))}
+                          </div>
+                        </section>
+                        <section className="audit-chart-card">
+                          <div><h3>Event mix</h3><p>{auditOverview.fallback_count} local/fallback generations recorded</p></div>
+                          <div className="breakdown-chart">
+                            {auditOverview.event_breakdown.map(item => (
+                              <div className="breakdown-row" key={item.event_type}>
+                                <span>{item.event_type.replaceAll('_', ' ')}</span>
+                                <div className="breakdown-track"><div className="breakdown-fill" style={{ width: `${(item.count / auditMaxBreakdownCount) * 100}%` }} /></div>
+                                <strong>{item.count}</strong>
+                              </div>
+                            ))}
+                          </div>
+                        </section>
+                      </div>
+                    </>
+                  )}
+
+                  <section className="audit-table-card">
+                    <div className="audit-table-heading">
+                      <div><h3>Recent events</h3><p>Newest first; retain this table as demo evidence of access-control decisions.</p></div>
+                      <select value={auditFilter} onChange={e => { setAuditFilter(e.target.value); loadAuditData(token, e.target.value) }} aria-label="Filter audit events">
+                        <option value="">All event types</option>
+                        <option value="query">Queries</option>
+                        <option value="document_uploaded">Document uploads</option>
+                        <option value="document_permissions_updated">Document permission changes</option>
+                        <option value="user_permissions_updated">User permission changes</option>
+                        <option value="department_updated">Department changes</option>
+                        <option value="role_updated">Role changes</option>
+                      </select>
+                    </div>
+                    <div className="audit-table-scroll">
+                      <table className="audit-table">
+                        <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Outcome</th><th>Latency</th><th>Safe details</th></tr></thead>
+                        <tbody>
+                          {auditEvents.map(event => (
+                            <tr key={event.id}>
+                              <td>{event.created_at ? new Date(event.created_at).toLocaleString() : '—'}</td>
+                              <td>{event.actor_email || 'System'}</td>
+                              <td><span className="audit-action-label">{event.event_type.replaceAll('_', ' ')}</span></td>
+                              <td><span className={`audit-outcome ${event.outcome === 'success' ? 'success' : 'warning'}`}>{event.outcome.replaceAll('_', ' ')}</span></td>
+                              <td>{event.latency_ms == null ? '—' : `${event.latency_ms} ms`}</td>
+                              <td>{formatAuditDetails(event)}</td>
+                            </tr>
+                          ))}
+                          {!auditEvents.length && <tr><td colSpan={6} className="audit-no-events">No audit events match this filter yet.</td></tr>}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+                </div>
               )}
             </section>
           </div>

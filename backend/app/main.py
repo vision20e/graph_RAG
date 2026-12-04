@@ -1,14 +1,19 @@
+import csv
 import json
+from collections import Counter
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
+from io import StringIO
 from pathlib import Path
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
+from time import perf_counter
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from .config import settings
 from .database import Base, engine, get_db, migrate_users_table
-from .models import User, ChatSession, ChatMessage
+from .models import AuditEvent, User, ChatSession, ChatMessage
 from pypdf import PdfReader
 from .schemas import (
     AuthResponse,
@@ -39,6 +44,40 @@ from .services import AuthorizationGraph, RetrievalService
 
 graph = AuthorizationGraph()
 retrieval = RetrievalService()
+
+
+def record_audit_event(
+    db: Session,
+    actor: User,
+    event_type: str,
+    outcome: str = "success",
+    *,
+    latency_ms: float | None = None,
+    details: dict | None = None,
+) -> None:
+    """Queue a safe audit event. Query text, document content, JWTs, and API keys are never stored."""
+    db.add(AuditEvent(
+        id=new_user_id(),
+        tenant_id=actor.tenant_id,
+        actor_user_id=actor.id,
+        actor_email=actor.email,
+        event_type=event_type,
+        outcome=outcome,
+        latency_ms=latency_ms,
+        details=details or {},
+    ))
+
+
+def serialize_audit_event(event: AuditEvent) -> dict:
+    return {
+        "id": event.id,
+        "actor_email": event.actor_email,
+        "event_type": event.event_type,
+        "outcome": event.outcome,
+        "latency_ms": event.latency_ms,
+        "details": event.details or {},
+        "created_at": event.created_at.isoformat() if event.created_at else None,
+    }
 
 
 @asynccontextmanager
@@ -137,6 +176,16 @@ def admin_user_permissions(user_id: str, payload: UserPermissionsRequest, admin:
     if not target or target.tenant_id != admin.tenant_id:
         raise HTTPException(status_code=404, detail="User not found")
     graph.update_user_permissions(target.id, target.tenant_id, payload.departments, payload.roles, payload.direct_document_ids)
+    record_audit_event(
+        db, admin, "user_permissions_updated",
+        details={
+            "target_user_id": target.id,
+            "department_count": len(payload.departments),
+            "role_count": len(payload.roles),
+            "direct_document_count": len(payload.direct_document_ids),
+        },
+    )
+    db.commit()
     return admin_user_detail(user_id, admin, db)
 
 
@@ -147,6 +196,7 @@ def delete_user(user_id: str, admin: User = Depends(admin_user), db: Session = D
         raise HTTPException(status_code=400, detail="Only non-admin users in your tenant can be deleted")
     graph.delete_user(target.id, target.tenant_id)
     db.delete(target)
+    record_audit_event(db, admin, "user_deleted", details={"target_user_id": target.id})
     db.commit()
 
 
@@ -156,9 +206,11 @@ def admin_documents(admin: User = Depends(admin_user)):
 
 
 @app.delete("/admin/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_document(document_id: str, admin: User = Depends(admin_user)):
+def delete_document(document_id: str, admin: User = Depends(admin_user), db: Session = Depends(get_db)):
     if not graph.delete_document(document_id, admin.tenant_id):
         raise HTTPException(status_code=404, detail="Document not found")
+    record_audit_event(db, admin, "document_deleted", details={"document_id": document_id})
+    db.commit()
 
 
 @app.post("/admin/documents/{document_id}/permissions", response_model=DocumentSummary)
@@ -170,6 +222,16 @@ def set_document_permissions(document_id: str, payload: DocumentPermissionsReque
     user_entries = [{"id": u.id, "email": u.email} for u in users]
     if not graph.set_document_permissions(document_id, admin.tenant_id, user_entries, payload.departments, payload.roles):
         raise HTTPException(status_code=404, detail="Document not found")
+    record_audit_event(
+        db, admin, "document_permissions_updated",
+        details={
+            "document_id": document_id,
+            "direct_user_count": len(user_entries),
+            "department_count": len(payload.departments),
+            "role_count": len(payload.roles),
+        },
+    )
+    db.commit()
     return next(item for item in graph.list_documents(admin.tenant_id) if item["id"] == document_id)
 
 
@@ -179,8 +241,11 @@ def admin_departments(admin: User = Depends(admin_user)):
 
 
 @app.post("/admin/departments", response_model=DepartmentSummary, status_code=status.HTTP_201_CREATED)
-def create_department(payload: CreateDepartmentRequest, admin: User = Depends(admin_user)):
-    return graph.create_department(admin.tenant_id, payload.name)
+def create_department(payload: CreateDepartmentRequest, admin: User = Depends(admin_user), db: Session = Depends(get_db)):
+    department = graph.create_department(admin.tenant_id, payload.name)
+    record_audit_event(db, admin, "department_created", details={"department_id": department["id"]})
+    db.commit()
+    return department
 
 
 @app.post("/admin/departments/{department_id}", response_model=DepartmentSummary)
@@ -195,12 +260,19 @@ def update_department(department_id: str, payload: DepartmentUpdateRequest, admi
     target = next((d for d in depts if d["id"] == department_id.lower()), None)
     if not target:
         raise HTTPException(status_code=404, detail="Department not found")
+    record_audit_event(
+        db, admin, "department_updated",
+        details={"department_id": target["id"], "member_count": len(user_entries), "document_count": len(payload.document_ids)},
+    )
+    db.commit()
     return target
 
 
 @app.delete("/admin/departments/{department_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_department(department_id: str, admin: User = Depends(admin_user)):
+def delete_department(department_id: str, admin: User = Depends(admin_user), db: Session = Depends(get_db)):
     graph.delete_department(admin.tenant_id, department_id)
+    record_audit_event(db, admin, "department_deleted", details={"department_id": department_id.lower()})
+    db.commit()
 
 
 @app.get("/admin/roles", response_model=list[RoleSummary])
@@ -209,8 +281,11 @@ def admin_roles(admin: User = Depends(admin_user)):
 
 
 @app.post("/admin/roles", response_model=RoleSummary, status_code=status.HTTP_201_CREATED)
-def create_role(payload: CreateRoleRequest, admin: User = Depends(admin_user)):
-    return graph.create_role(admin.tenant_id, payload.name)
+def create_role(payload: CreateRoleRequest, admin: User = Depends(admin_user), db: Session = Depends(get_db)):
+    role = graph.create_role(admin.tenant_id, payload.name)
+    record_audit_event(db, admin, "role_created", details={"role_id": role["id"]})
+    db.commit()
+    return role
 
 
 @app.post("/admin/roles/{role_id}", response_model=RoleSummary)
@@ -225,16 +300,23 @@ def update_role(role_id: str, payload: RoleUpdateRequest, admin: User = Depends(
     target = next((r for r in roles if r["id"] == role_id.lower()), None)
     if not target:
         raise HTTPException(status_code=404, detail="Role not found")
+    record_audit_event(
+        db, admin, "role_updated",
+        details={"role_id": target["id"], "member_count": len(user_entries), "document_count": len(payload.document_ids)},
+    )
+    db.commit()
     return target
 
 
 @app.delete("/admin/roles/{role_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_role(role_id: str, admin: User = Depends(admin_user)):
+def delete_role(role_id: str, admin: User = Depends(admin_user), db: Session = Depends(get_db)):
     graph.delete_role(admin.tenant_id, role_id)
+    record_audit_event(db, admin, "role_deleted", details={"role_id": role_id.lower()})
+    db.commit()
 
 
 @app.post("/admin/reload-api-key")
-def reload_api_key(payload: dict, _: User = Depends(admin_user)):
+def reload_api_key(payload: dict, admin: User = Depends(admin_user), db: Session = Depends(get_db)):
     """Hot-swap the Gemini API key without restarting the container.
     Send: {"api_key": "YOUR_NEW_KEY"}
     """
@@ -242,7 +324,94 @@ def reload_api_key(payload: dict, _: User = Depends(admin_user)):
     if not new_key:
         raise HTTPException(status_code=400, detail="api_key must not be empty")
     retrieval.reload_api_key(new_key)
+    record_audit_event(db, admin, "gemini_api_key_reloaded")
+    db.commit()
     return {"status": "ok", "message": "Gemini API key reloaded successfully"}
+
+
+@app.get("/admin/audit/overview")
+def audit_overview(admin: User = Depends(admin_user), db: Session = Depends(get_db)):
+    """Return compact, display-ready metrics for the admin observability dashboard."""
+    events = db.scalars(
+        select(AuditEvent)
+        .where(AuditEvent.tenant_id == admin.tenant_id)
+        .order_by(AuditEvent.created_at.desc())
+        .limit(1000)
+    ).all()
+    query_events = [event for event in events if event.event_type == "query"]
+    latency_values = [event.latency_ms for event in query_events if event.latency_ms is not None]
+    fallback_count = sum(
+        1 for event in query_events
+        if (event.details or {}).get("generation_mode") in {"local_extractive", "extractive_fallback"}
+    )
+
+    today = datetime.now(timezone.utc).date()
+    daily_counts = Counter()
+    for event in events:
+        if event.created_at:
+            event_day = event.created_at.date()
+            if event_day >= today - timedelta(days=6):
+                daily_counts[event_day.isoformat()] += 1
+
+    event_counts = Counter(event.event_type for event in events)
+    return {
+        "total_events": len(events),
+        "query_count": len(query_events),
+        "no_access_count": sum(1 for event in query_events if event.outcome == "no_authorized_documents"),
+        "fallback_count": fallback_count,
+        "average_query_latency_ms": round(sum(latency_values) / len(latency_values), 2) if latency_values else 0,
+        "daily_events": [
+            {"date": (today - timedelta(days=offset)).isoformat(), "count": daily_counts[(today - timedelta(days=offset)).isoformat()]}
+            for offset in range(6, -1, -1)
+        ],
+        "event_breakdown": [
+            {"event_type": event_type, "count": count}
+            for event_type, count in event_counts.most_common(6)
+        ],
+    }
+
+
+@app.get("/admin/audit/events")
+def list_audit_events(
+    event_type: str | None = None,
+    limit: int = 100,
+    admin: User = Depends(admin_user),
+    db: Session = Depends(get_db),
+):
+    capped_limit = max(1, min(limit, 250))
+    query = select(AuditEvent).where(AuditEvent.tenant_id == admin.tenant_id)
+    if event_type:
+        query = query.where(AuditEvent.event_type == event_type)
+    events = db.scalars(query.order_by(AuditEvent.created_at.desc()).limit(capped_limit)).all()
+    return [serialize_audit_event(event) for event in events]
+
+
+@app.get("/admin/audit/export")
+def export_audit_events(admin: User = Depends(admin_user), db: Session = Depends(get_db)):
+    events = db.scalars(
+        select(AuditEvent)
+        .where(AuditEvent.tenant_id == admin.tenant_id)
+        .order_by(AuditEvent.created_at.desc())
+        .limit(1000)
+    ).all()
+    output = StringIO()
+    writer = csv.DictWriter(output, fieldnames=["timestamp", "actor", "event_type", "outcome", "latency_ms", "details"])
+    writer.writeheader()
+    for event in events:
+        writer.writerow({
+            "timestamp": event.created_at.isoformat() if event.created_at else "",
+            "actor": event.actor_email or "",
+            "event_type": event.event_type,
+            "outcome": event.outcome,
+            "latency_ms": event.latency_ms if event.latency_ms is not None else "",
+            "details": json.dumps(event.details or {}, sort_keys=True),
+        })
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=audit-events.csv"},
+    )
+
 
 def chunk_text(text: str, size: int = 1200, overlap: int = 200) -> list[str]:
     normalized = " ".join(text.split())
@@ -298,6 +467,17 @@ async def upload_document(
         retrieval.index_document(document_id, title, user.tenant_id, chunks)
     except RuntimeError as error:
         raise HTTPException(status_code=503, detail=str(error))
+    record_audit_event(
+        db, user, "document_uploaded",
+        details={
+            "document_id": document_id,
+            "chunk_count": len(chunks),
+            "direct_user_count": len(user_entries),
+            "department_count": len(departments),
+            "role_count": len(roles),
+        },
+    )
+    db.commit()
     return {"document_id": document_id, "title": title, "chunk_count": len(chunks)}
 
 
@@ -307,17 +487,38 @@ def user_upload_disabled(_: User = Depends(current_user)):
 
 
 @app.post("/search", response_model=SearchResponse)
-def search(payload: SearchRequest, user: User = Depends(current_user)):
-    allowed_ids = graph.allowed_documents(user.id, user.tenant_id)
+def search(payload: SearchRequest, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    started_at = perf_counter()
+    allowed_ids, auth_cache_hit = graph.allowed_documents_with_trace(user.id, user.tenant_id)
     if not allowed_ids:
+        record_audit_event(
+            db, user, "query", "no_authorized_documents",
+            latency_ms=round((perf_counter() - started_at) * 1000, 2),
+            details={"channel": "search", "query_length": len(payload.query), "auth_cache_hit": auth_cache_hit, "authorized_document_count": 0, "retrieved_chunk_count": 0, "generation_mode": "not_run"},
+        )
+        db.commit()
         return {"answer": "No authorized documents matched this request.", "citations": [], "authorized_document_count": 0}
 
     try:
         chunks = retrieval.search(payload.query, user.tenant_id, allowed_ids)
-        answer = retrieval.synthesize(payload.query, chunks)
+        answer, generation_mode = retrieval.synthesize(payload.query, chunks)
     except RuntimeError as error:
         raise HTTPException(status_code=503, detail=str(error))
     citations = [{"document_id": chunk["document_id"], "title": chunk["title"], "excerpt": chunk["text"][:240]} for chunk in chunks]
+    record_audit_event(
+        db, user, "query",
+        latency_ms=round((perf_counter() - started_at) * 1000, 2),
+        details={
+            "channel": "search",
+            "query_length": len(payload.query),
+            "auth_cache_hit": auth_cache_hit,
+            "authorized_document_count": len(allowed_ids),
+            "retrieved_chunk_count": len(chunks),
+            "citation_count": len(citations),
+            "generation_mode": generation_mode,
+        },
+    )
+    db.commit()
     return {"answer": answer, "citations": citations, "authorized_document_count": len(allowed_ids)}
 
 
@@ -413,15 +614,18 @@ def send_chat_message(chat_id: str, payload: SendMessageRequest, user: User = De
         session.title = user_msg_content[:40].strip() + ("..." if len(user_msg_content) > 40 else "")
 
     # 2. Graph Authorization check via Neo4j / Redis
-    allowed_ids = graph.allowed_documents(user.id, user.tenant_id)
+    started_at = perf_counter()
+    allowed_ids, auth_cache_hit = graph.allowed_documents_with_trace(user.id, user.tenant_id)
     citations = []
+    chunks = []
+    generation_mode = "not_run"
 
     if not allowed_ids:
         answer = "No authorized documents matched this request."
     else:
         try:
             chunks = retrieval.search(user_msg_content, user.tenant_id, allowed_ids)
-            answer = retrieval.synthesize(user_msg_content, chunks)
+            answer, generation_mode = retrieval.synthesize(user_msg_content, chunks)
             citations = [{"document_id": chunk["document_id"], "title": chunk["title"], "excerpt": chunk["text"][:240]} for chunk in chunks]
         except RuntimeError as error:
             raise HTTPException(status_code=503, detail=str(error))
@@ -436,6 +640,20 @@ def send_chat_message(chat_id: str, payload: SendMessageRequest, user: User = De
         authorized_document_count=len(allowed_ids),
     )
     db.add(assistant_msg)
+    record_audit_event(
+        db, user, "query",
+        "no_authorized_documents" if not allowed_ids else "success",
+        latency_ms=round((perf_counter() - started_at) * 1000, 2),
+        details={
+            "channel": "chat",
+            "query_length": len(user_msg_content),
+            "auth_cache_hit": auth_cache_hit,
+            "authorized_document_count": len(allowed_ids),
+            "retrieved_chunk_count": len(chunks),
+            "citation_count": len(citations),
+            "generation_mode": generation_mode,
+        },
+    )
     db.commit()
     db.refresh(user_msg)
     db.refresh(assistant_msg)
